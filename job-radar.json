@@ -1,0 +1,373 @@
+{
+  "name": "Job Radar",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "days",
+              "triggerAtHour": 10
+            }
+          ]
+        }
+      },
+      "name": "Every day at 10:00",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        0
+      ]
+    },
+    {
+      "parameters": {},
+      "name": "Start manually",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "s1",
+              "name": "sheetUrl",
+              "value": "PASTE_GOOGLE_SHEET_URL_HERE",
+              "type": "string"
+            },
+            {
+              "id": "s2",
+              "name": "discordWebhookUrl",
+              "value": "PASTE_DISCORD_WEBHOOK_URL_HERE",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "name": "Settings",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        240,
+        100
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Himalayas: official public API for remote jobs (docs: https://himalayas.app/api).\n// No key needed. Every result is a remote job that is open to people living in Germany.\nconst SEARCHES = ['Werkstudent', 'Working Student', 'Studentische Hilfskraft'];\nconst API_URL = 'https://himalayas.app/jobs/api/search';\nconst MAX_AGE_DAYS = 50;   // skip ads listed longer ago\nconst MAX_PAGES = 8;       // safety limit per search (20 jobs per page)\nconst PAUSE = 2000;        // milliseconds between requests (stays below 30 requests per minute)\nconst MAX_WAIT = 120;      // longest wait in seconds if the site asks us to slow down\nconst SOURCE = 'Himalayas';\nconst isStudentJob = /werkstud|working student|studentische|studierende|student (job|assistant)/i;\n\nconst now = Date.now() / 1000;\nconst oldest = now - MAX_AGE_DAYS * 24 * 60 * 60;\n\nconst wait = ms => new Promise(resolve => setTimeout(resolve, ms));\nconst problems = [];\nconst found = new Map();   // guid -> job (no duplicates)\nlet requests = 0;\n\n// One request. If the site is busy (429 or 5xx), wait as long as it asks and try once more.\n// After any other answer, or if the wait would be too long, leave this source alone until the next run.\nconst getJson = async (url, qs) => {\n  for (let attempt = 1; ; attempt++) {\n    if (requests++) await wait(PAUSE);\n    const { statusCode, headers, body } = await this.helpers.httpRequest({\n      method: 'GET', url, qs, json: true, timeout: 30000,\n      returnFullResponse: true, ignoreHttpStatusErrors: true,\n    });\n    if (statusCode === 200) return body;\n    const seconds = Number(headers['retry-after']) || 60;\n    const isBusy = statusCode === 429 || statusCode >= 500;\n    if (!isBusy || attempt === 2 || seconds > MAX_WAIT) throw new Error(`HTTP ${statusCode}, stopped until the next run`);\n    await wait(seconds * 1000);\n  }\n};\n\ntry {\n  for (const q of SEARCHES) {\n    let page = 1;\n    for (; page <= MAX_PAGES; page++) {\n      const { jobs } = await getJson(API_URL, { q, country: 'DE', sort: 'recent', page });\n      if (!Array.isArray(jobs)) throw new Error('unexpected answer, maybe the API has changed');\n      if (!jobs.length) break;\n      for (const job of jobs) found.set(job.guid, job);\n      if (jobs.every(job => job.pubDate < oldest)) break; // newest first: only older ads would follow\n    }\n    if (page > MAX_PAGES) problems.push(`\"${q}\": more than ${MAX_PAGES} pages, the rest was not loaded`);\n  }\n} catch (error) {\n  problems.push(error.message);\n}\n\nconst workingHours = { 'Full Time': 'full-time', 'Part Time': 'part-time', 'Intern': 'student / intern' };\n\nconst jobs = [...found.values()]\n  .filter(job => isStudentJob.test(job.title))\n  .filter(job => job.pubDate >= oldest && (!job.expiryDate || job.expiryDate > now))\n  .map(job => ({\n    json: {\n      'ID': 'himalayas-' + job.guid.replace(/^https?:\\/\\/[^/]+\\//, ''),\n      'Found on': $now.toFormat('dd.MM.yyyy'),\n      'Source': SOURCE,\n      'Company': job.companyName,\n      'Job title': job.title,\n      'Location': (job.locationRestrictions || []).join(', ') || 'Worldwide',\n      'Remote': 'remote',\n      'Working hours': workingHours[job.employmentType] ?? job.employmentType ?? '',\n      'Published on': DateTime.fromSeconds(job.pubDate, { zone: 'Europe/Berlin' }).toFormat('dd.MM.yyyy'), // same date as \"Listed on\" on the website\n      'Link': job.applicationLink,\n      _occupation: (job.categories || []).join(' ').replace(/-/g, ' '), // only used by the IT filter\n    },\n  }));\n\n// The first item is a status report, so the workflow always continues, even with 0 jobs\nreturn [{ json: { _status: { source: SOURCE, loaded: found.size, matching: jobs.length, problems } } }, ...jobs];"
+      },
+      "name": "Search Himalayas",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        500,
+        0
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Arbeitnow: load the newest ads and keep remote student jobs\nconst API_URL = 'https://www.arbeitnow.com/api/job-board-api';\nconst MAX_AGE_DAYS = 50;   // skip ads posted longer ago\nconst MAX_PAGES = 5;       // safety limit: the API has no search, so we read the newest pages\nconst PAUSE = 2000;        // milliseconds between requests\nconst MAX_WAIT = 120;      // longest wait in seconds if the site asks us to slow down\nconst SOURCE = 'Arbeitnow';\nconst isStudentJob = /werkstud|working student|studentische|studierende|student job/i;\n\nconst oldest = Date.now() / 1000 - MAX_AGE_DAYS * 24 * 60 * 60; // created_at is in seconds\n\nconst wait = ms => new Promise(resolve => setTimeout(resolve, ms));\nconst problems = [];\nconst ads = [];\nlet requests = 0;\n\n// One request. If the site is busy (429 or 5xx), wait as long as it asks and try once more.\n// After any other answer, or if the wait would be too long, leave this source alone until the next run.\nconst getJson = async (url, qs) => {\n  for (let attempt = 1; ; attempt++) {\n    if (requests++) await wait(PAUSE);\n    const { statusCode, headers, body } = await this.helpers.httpRequest({\n      method: 'GET', url, qs, json: true, timeout: 30000,\n      returnFullResponse: true, ignoreHttpStatusErrors: true,\n    });\n    if (statusCode === 200) return body;\n    const seconds = Number(headers['retry-after']) || 60;\n    const isBusy = statusCode === 429 || statusCode >= 500;\n    if (!isBusy || attempt === 2 || seconds > MAX_WAIT) throw new Error(`HTTP ${statusCode}, stopped until the next run`);\n    await wait(seconds * 1000);\n  }\n};\n\ntry {\n  for (let page = 1; page <= MAX_PAGES; page++) {\n    const { data, links } = await getJson(API_URL, { page });\n    if (!Array.isArray(data)) throw new Error('unexpected answer, maybe the API has changed');\n    ads.push(...data);\n    if (!links?.next || !data.length) break;\n    if (data.every(ad => ad.created_at < oldest)) break; // only old ads on this page, so stop here\n  }\n} catch (error) {\n  problems.push(error.message);\n}\n\nconst jobs = ads\n  .filter(ad => ad.remote && isStudentJob.test(ad.title + ' ' + (ad.job_types || []).join(' ')))\n  .filter(ad => ad.created_at >= oldest)\n  .map(ad => ({\n    json: {\n      'ID': 'arbeitnow-' + ad.slug,\n      'Found on': $now.toFormat('dd.MM.yyyy'),\n      'Source': SOURCE,\n      'Company': ad.company_name,\n      'Job title': ad.title,\n      'Location': ad.location,\n      'Remote': 'remote',\n      'Working hours': (ad.job_types || []).join(', '),\n      'Published on': DateTime.fromSeconds(ad.created_at, { zone: 'Europe/Berlin' }).toFormat('dd.MM.yyyy'),\n      'Link': ad.url,\n      _occupation: (ad.tags || []).join(' '),\n    },\n  }));\n\nreturn [{ json: { _status: { source: SOURCE, loaded: ads.length, matching: jobs.length, problems } } }, ...jobs];"
+      },
+      "name": "Search Arbeitnow",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        500,
+        200
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Working Student Jobs: official free API for student jobs in Germany (docs: https://www.workingstudentjobs.de/developers).\n// No key needed. Two searches: remote jobs everywhere, and hybrid IT jobs near home.\nconst API_URL = 'https://www.workingstudentjobs.de/api/v1/jobs';\nconst SEARCHES = [\n  { remote: 'remote' },\n  { remote: 'hybrid', field: 'tech' }, // only kept if the job is in one of the HYBRID_STATES\n];\nconst HYBRID_STATES = ['NW'];  // NW = Nordrhein-Westfalen. Use [] to get remote jobs only\nconst MAX_AGE_DAYS = 50;       // skip ads posted longer ago\nconst MAX_PAGES = 10;          // safety limit per search (300 jobs per page)\nconst PAUSE = 2000;            // milliseconds between requests (below 30 per minute, the limit is 60)\nconst MAX_WAIT = 120;          // longest wait in seconds if the site asks us to slow down\nconst SOURCE = 'Working Student Jobs';\n\nconst now = Date.now();\nconst oldest = now - MAX_AGE_DAYS * 24 * 60 * 60 * 1000;\nconst isTooOld = job => new Date(job.posted_at).getTime() < oldest;\n\nconst wait = ms => new Promise(resolve => setTimeout(resolve, ms));\nconst problems = [];\nconst found = new Map();       // id -> job (no duplicates)\nlet requests = 0;\n\n// One request. If the site is busy (429 or 5xx), wait as long as it asks and try once more.\n// After any other answer, or if the wait would be too long, leave this source alone until the next run.\nconst getJson = async (url, qs) => {\n  for (let attempt = 1; ; attempt++) {\n    if (requests++) await wait(PAUSE);\n    const { statusCode, headers, body } = await this.helpers.httpRequest({\n      method: 'GET', url, qs, json: true, timeout: 30000,\n      returnFullResponse: true, ignoreHttpStatusErrors: true,\n    });\n    if (statusCode === 200) return body;\n    const seconds = Number(headers['retry-after']) || 60;\n    const isBusy = statusCode === 429 || statusCode >= 500;\n    if (!isBusy || attempt === 2 || seconds > MAX_WAIT) throw new Error(`HTTP ${statusCode}, stopped until the next run`);\n    await wait(seconds * 1000);\n  }\n};\n\ntry {\n  for (const search of SEARCHES) {\n    if (search.remote === 'hybrid' && !HYBRID_STATES.length) continue;\n    let url = API_URL;\n    let query = { type: 'working_student', limit: 300, ref: 'job-radar', ...search };\n    for (let page = 1; url; page++) {\n      if (page > MAX_PAGES) { problems.push(`${search.remote}: more than ${MAX_PAGES} pages, the rest was not loaded`); break; }\n      const { data, links } = await getJson(url, query);\n      if (!Array.isArray(data)) throw new Error('unexpected answer, maybe the API has changed');\n      for (const job of data) found.set(job.id, job);\n      if (data.length && data.every(isTooOld)) break; // only old ads on this page, so stop here\n      url = links?.next; // complete address of the next page, empty on the last page\n      query = undefined;\n    }\n  }\n} catch (error) {\n  problems.push(error.message);\n}\n\nconst hoursOf = job => {\n  const { min, max } = job.details?.hours_per_week ?? {};\n  if (!min && !max) return 'working student';\n  return (min && max && min !== max ? `${min}-${max}` : `${max || min}`) + ' h/week';\n};\n\nconst jobs = [...found.values()]\n  .filter(job => job.working_mode === 'remote' || HYBRID_STATES.includes(job.location?.state_code))\n  .filter(job => !isTooOld(job))\n  .filter(job => !job.expires_at || new Date(job.expires_at).getTime() > now)\n  .map(job => ({\n    json: {\n      'ID': 'wsj-' + job.id,\n      'Found on': $now.toFormat('dd.MM.yyyy'),\n      'Source': SOURCE,\n      'Company': job.company?.name ?? '',\n      'Job title': job.title,\n      'Location': job.location?.city ?? 'Germany',\n      'Remote': job.working_mode === 'remote' ? 'remote' : 'home office possible',\n      'Working hours': hoursOf(job),\n      'Published on': DateTime.fromISO(job.posted_at, { zone: 'Europe/Berlin' }).toFormat('dd.MM.yyyy'),\n      'Link': job.url,\n      _occupation: `${job.field === 'tech' ? 'software' : ''} ${job.sub_field ?? ''}`, // only used by the IT filter\n    },\n  }));\n\n// The first item is a status report, so the workflow always continues, even with 0 jobs\nreturn [{ json: { _status: { source: SOURCE, loaded: found.size, matching: jobs.length, problems } } }, ...jobs];"
+      },
+      "name": "Search Working Student Jobs",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        500,
+        400
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "numberInputs": 3
+      },
+      "name": "Combine sources",
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3,
+      "position": [
+        760,
+        100
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Keep IT jobs and remove duplicates (same company + same title).\n// The three search nodes only deliver student jobs, so this is not checked again here.\nconst SOURCES = ['Himalayas', 'Arbeitnow', 'Working Student Jobs'];\nconst isDualStudy = /duales? stud|dual stud/i;\n\n// Short words must match exactly (upper case), otherwise \"IT\" would also match \"mit\"\nconst itShort = /(?<![A-Za-z])(IT|KI|AI|GenAI|ML|QA|SAP|UX|UI|SQL|ERP|CRM|API|LLM|RPA|ITSM)(?![A-Za-z])/;\nconst itWords = new RegExp([\n  'informati[ck]', 'software', 'programmier', 'developer', 'entwickler',\n  '(web|app|software|spiele|game|java|python|backend|frontend|plattform|system)[- ]?(entwicklung|development)',\n  'full[- ]?stack', 'front[- ]?end', 'back[- ]?end', 'cloud', 'devops', 'kubernetes', 'linux',\n  '\\\\bdata\\\\b', 'daten(analy|bank|wissenschaft|verarbeitung|engineer|management)', 'analytics', 'business intelligence',\n  'machine learning', 'deep learning', 'künstliche intelligenz', 'artificial intelligence', 'computer vision',\n  'cyber', 'informationssicherheit', 'security', 'netzwerk(technik|admin)', 'system(admin|engineer|integrat)',\n  'automatisierung', 'automation', 'robotik', 'robotics', 'python', '\\\\bjava', 'typescript', 'c\\\\+\\\\+', 'c#', '\\\\.net\\\\b',\n  '\\\\bunity\\\\b', '\\\\bunreal\\\\b', 'godot', '\\\\bgam(e|es|ing)\\\\b', 'spieleentwick', 'embedded', 'firmware', 'algorithm',\n  // IT support and administration\n  '\\\\bit[-_ ]?(support|service|mitarbeiter|administrat|techni|help|consult|operations)', '(first|second|third|1st|2nd|3rd)[- ]?level',\n  'help[- ]?desk', 'service[- ]?desk', '(tech|technical|technischer?|user|anwender|application)[- ]?(customer[- ]?)?support',\n  'anwendungsbetreu', 'application management', 'microsoft 365', '\\\\bm365\\\\b', 'sharepoint', 'active directory',\n  // automation, AI and testing\n  'power (automate|platform|apps|bi)\\\\b', '\\\\bn8n\\\\b', 'zapier', 'uipath', 'chatbot', '\\\\bprompt', 'agentic', 'generative',\n  'reinforcement learning', 'penetration ?test', 'pentest', 'test ?(engineer|automation|management)', 'software[- ]testing',\n  'web ?(design|analy)', 'wordpress', 'scrum',\n  'softwaretest', 'testautomat', '\\\\btester', 'digitalisierung', 'low[- ]?code', 'no[- ]?code',\n].join('|'), 'i');\n\nconst isIt = job => {\n  const text = `${job['Job title']} ${job._occupation || ''}`;\n  return itShort.test(text) || itWords.test(text);\n};\n\n// Same job from two sources? Compare company + title without \"GmbH\", \"(m/w/d)\" and special characters\nconst keyOf = job => {\n  const clean = text => String(text ?? '').toLowerCase()\n    .replace(/\\((?:[mwfdxi*]|div\\.?)(?:\\s*[\\/|]\\s*(?:[mwfdxi*]|div\\.?))+\\)|\\((?:gn|all genders)\\)/g, ' ')\n    .replace(/[^\\p{L}\\p{N}]+/gu, ' ').trim();\n  const company = clean(job['Company']).replace(/\\b(gmbh|mbh|ag|se|kg|ug|co|group)\\b/g, ' ').replace(/\\s+/g, ' ').trim();\n  return `${company}|${clean(job['Job title'])}`;\n};\n\nconst statuses = [];\nconst seen = new Map();\nfor (const { json } of $input.all()) {\n  if (json._status) statuses.push(json._status);\n  if (!json['ID'] || isDualStudy.test(json['Job title']) || !isIt(json)) continue;\n  const key = keyOf(json);\n  if (!seen.has(key)) seen.set(key, json); // the sources deliver remote jobs first, so the remote version is kept\n}\n\n// A source that crashed or found nothing at all must not look like a quiet day\nfor (const source of SOURCES) {\n  const status = statuses.find(s => s.source === source);\n  if (!status) statuses.push({ source, loaded: 0, matching: 0, problems: ['the search stopped with an error, please open this node in n8n'] });\n  else if (!status.loaded && !status.problems.length) status.problems.push('0 ads loaded, maybe the API has changed');\n}\n\nconst jobs = [...seen.values()].map(({ _occupation, ...job }) => ({ json: job }));\nreturn [{ json: { _statuses: statuses } }, ...jobs];"
+      },
+      "name": "Filter IT jobs",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1000,
+        100
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "read",
+        "documentId": {
+          "__rl": true,
+          "mode": "url",
+          "value": "={{ $('Settings').first().json.sheetUrl }}"
+        },
+        "sheetName": {
+          "__rl": true,
+          "mode": "name",
+          "value": "Stellen"
+        },
+        "options": {}
+      },
+      "name": "Read sheet",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        1240,
+        100
+      ],
+      "executeOnce": true,
+      "alwaysOutputData": true,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Compare with the sheet and keep only jobs that are not in it yet\nconst rows = $input.all().map(i => i.json).filter(r => Object.keys(r).length);\n// If the sheet could not be read, add nothing. Otherwise every job would be added a second time.\n// \"Build Discord message\" sends the warning.\nif (rows.length && !('ID' in rows[0] && 'Company' in rows[0] && 'Job title' in rows[0])) return [];\n\n// Same job from two sources? Compare company + title without \"GmbH\", \"(m/w/d)\" and special characters\nconst keyOf = job => {\n  const clean = text => String(text ?? '').toLowerCase()\n    .replace(/\\((?:[mwfdxi*]|div\\.?)(?:\\s*[\\/|]\\s*(?:[mwfdxi*]|div\\.?))+\\)|\\((?:gn|all genders)\\)/g, ' ')\n    .replace(/[^\\p{L}\\p{N}]+/gu, ' ').trim();\n  const company = clean(job['Company']).replace(/\\b(gmbh|mbh|ag|se|kg|ug|co|group)\\b/g, ' ').replace(/\\s+/g, ' ').trim();\n  return `${company}|${clean(job['Job title'])}`;\n};\nconst knownIds = new Set(rows.map(r => String(r['ID'])));\nconst knownKeys = new Set(rows.map(keyOf)); // catches the same job coming from another source\n\n// Text from other websites must never run as a formula in the sheet\nconst asText = value => /^[=+@-]/.test(value) ? `'${value}` : value;\n\nreturn $('Filter IT jobs').all()\n  .filter(({ json }) => json['ID'] && !knownIds.has(json['ID']) && !knownKeys.has(keyOf(json)))\n  .map(({ json }) => ({ json: Object.fromEntries(Object.entries(json).map(([name, value]) => [name, asText(value)])) }));"
+      },
+      "name": "Keep only new jobs",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1480,
+        100
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "mode": "url",
+          "value": "={{ $('Settings').first().json.sheetUrl }}"
+        },
+        "sheetName": {
+          "__rl": true,
+          "mode": "name",
+          "value": "Stellen"
+        },
+        "columns": {
+          "mappingMode": "autoMapInputData",
+          "value": {},
+          "matchingColumns": [],
+          "schema": []
+        },
+        "options": {
+          "cellFormat": "USER_ENTERED"
+        }
+      },
+      "name": "Add to sheet",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        1740,
+        100
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Build the Discord messages (max. 2000 characters each, so long lists are split)\nconst LIMIT = 1900;\nconst MAX_JOBS = 30;\nconst escape = t => String(t ?? '').replace(/([*_~`|\\\\])/g, '\\\\$1');\n\nconst jobs = $('Keep only new jobs').isExecuted ? $('Keep only new jobs').all().map(i => i.json) : [];\nconst { _statuses: statuses } = $('Filter IT jobs').first().json;\nconst isRemote = job => /remote/i.test(job['Remote']); // \"home office possible\" does not count\nconst remoteJobs = jobs.filter(isRemote).length;\n\n// Problems with Google Sheets\nconst textOf = error => typeof error === 'string' ? error : error?.message ?? 'unknown error';\nconst sheetProblems = [];\nconst firstRow = $input.first()?.json ?? {};\nif (Object.keys(firstRow).length && !('ID' in firstRow && 'Company' in firstRow && 'Job title' in firstRow)) {\n  sheetProblems.push(`The sheet could not be read, so nothing was added: ${firstRow.error ? textOf(firstRow.error) : 'ID, Company or Job title is missing in the first row'}`);\n}\nconst addError = jobs.length && $('Add to sheet').isExecuted && $('Add to sheet').all().find(i => i.json.error)?.json.error;\nif (addError) sheetProblems.push(`The new jobs could not be saved in the sheet: ${textOf(addError)}`);\n\nconst hasProblems = sheetProblems.length > 0 || statuses.some(s => s.problems.length);\n\nconst lines = [jobs.length\n  ? `🎯 **Job Radar:** ${jobs.length} new job(s), ${remoteJobs} of them remote`\n  : hasProblems ? '⚠️ **Job Radar:** 0 new jobs, but there were problems (see below)'\n  : '✅ **Job Radar:** 0 new jobs today, everything is running'];\n\nfor (const p of sheetProblems) lines.push(`⚠️ Google Sheets: ${escape(p).slice(0, 400)}`);\nfor (const j of jobs.slice(0, MAX_JOBS)) {\n  const mark = isRemote(j) ? '🏠' : '•';\n  lines.push(`${mark} **${escape(j['Job title']).slice(0, 200)}** – ${escape(j['Company']).slice(0, 100)}\\n<${j['Link']}>`);\n}\nif (jobs.length > MAX_JOBS) lines.push(`… and ${jobs.length - MAX_JOBS} more in the sheet.`);\n\nlines.push('-# ' + statuses.map(s => `${s.source}: ${s.loaded} loaded, ${s.matching} matching`).join(' · '));\nfor (const s of statuses) {\n  for (const p of s.problems) lines.push(`⚠️ ${s.source}: ${escape(p).slice(0, 300)}`);\n}\n\nconst messages = [];\nlet current = '';\nfor (const line of lines) {\n  if (current && current.length + line.length + 1 > LIMIT) { messages.push(current); current = ''; }\n  current += (current ? '\\n' : '') + line;\n}\nmessages.push(current);\nreturn messages.map(content => ({ json: { content } }));"
+      },
+      "name": "Build Discord message",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1740,
+        320
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $('Settings').first().json.discordWebhookUrl }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ content: $json.content, allowed_mentions: { parse: [] } }) }}",
+        "options": {
+          "batching": {
+            "batch": {
+              "batchSize": 1,
+              "batchInterval": 1000
+            }
+          }
+        }
+      },
+      "name": "Send to Discord",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1980,
+        320
+      ]
+    }
+  ],
+  "connections": {
+    "Every day at 10:00": {
+      "main": [
+        [
+          {
+            "node": "Settings",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Start manually": {
+      "main": [
+        [
+          {
+            "node": "Settings",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Settings": {
+      "main": [
+        [
+          {
+            "node": "Search Himalayas",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Search Arbeitnow",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Search Working Student Jobs",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Search Himalayas": {
+      "main": [
+        [
+          {
+            "node": "Combine sources",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Search Arbeitnow": {
+      "main": [
+        [
+          {
+            "node": "Combine sources",
+            "type": "main",
+            "index": 1
+          }
+        ]
+      ]
+    },
+    "Search Working Student Jobs": {
+      "main": [
+        [
+          {
+            "node": "Combine sources",
+            "type": "main",
+            "index": 2
+          }
+        ]
+      ]
+    },
+    "Combine sources": {
+      "main": [
+        [
+          {
+            "node": "Filter IT jobs",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Filter IT jobs": {
+      "main": [
+        [
+          {
+            "node": "Read sheet",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read sheet": {
+      "main": [
+        [
+          {
+            "node": "Keep only new jobs",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Build Discord message",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Keep only new jobs": {
+      "main": [
+        [
+          {
+            "node": "Add to sheet",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Discord message": {
+      "main": [
+        [
+          {
+            "node": "Send to Discord",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "timezone": "Europe/Berlin",
+    "executionOrder": "v1"
+  }
+}
