@@ -1,2 +1,88 @@
-# job-radar
-n8n workflow that finds remote IT working student jobs in Germany and sends new ones to Google Sheets and Discord
+# Job Radar
+
+An n8n workflow that looks for remote and hybrid IT working student jobs (*Werkstudent*) in Germany every day, saves new ones in a Google Sheet and sends them to Discord.
+
+I built it because checking several job boards by hand every day takes time and shows the same ads again and again.
+
+## How it works
+
+```mermaid
+flowchart LR
+    T[Every day at 10:00] --> S[Settings]
+    S --> A[Himalayas API]
+    S --> B[Arbeitnow API]
+    S --> C[Working Student Jobs API]
+    A --> F[Filter IT jobs<br/>remove duplicates]
+    B --> F
+    C --> F
+    F --> R[Read sheet]
+    R --> N[Keep only new jobs]
+    N --> G[(Google Sheets)]
+    R --> M[Build message]
+    M --> D[Discord]
+```
+
+1. **Search:** three job APIs are searched for student jobs. Ads older than 50 days are skipped.
+2. **Filter:** only IT jobs are kept, using a keyword filter on the title and category. Dual study programmes are removed.
+3. **Remove duplicates:** company and title are compared without additions such as "GmbH" or "(m/w/d)", so the same job from two sources appears once.
+4. **Save:** only jobs that are not in the sheet yet are added.
+5. **Notify:** Discord gets the list of new jobs and a short status for each source.
+
+The filter is made of fixed rules. There is no AI model inside the workflow.
+
+### When something goes wrong
+
+- If one source fails, the other two still run, and Discord shows a warning.
+- If a site is busy (HTTP 429 or 5xx), the workflow waits as long as the site asks and tries once more. After that it leaves the source alone until the next run.
+- If the sheet cannot be read, nothing is added, so there are no duplicate rows.
+- If a source returns 0 ads, this is reported too, because it may mean that the API has changed.
+- Text from the job boards that starts like a formula is saved as plain text in the sheet.
+
+## Data sources
+
+| Source | Used for |
+| --- | --- |
+| [Himalayas](https://himalayas.app/api) | Remote jobs open to people in Germany |
+| [Arbeitnow](https://www.arbeitnow.com/blog/job-board-api) | Remote student jobs among the newest ads |
+| [Working Student Jobs](https://www.workingstudentjobs.de/developers) | Remote jobs in Germany and hybrid IT jobs in North Rhine-Westphalia |
+
+I only use official public APIs, and no website is scraped. The workflow waits 2 seconds between requests to the same source. The job ads belong to these sites, so this repository contains no job data. If you use the workflow, please read the terms of each source and keep your sheet private.
+
+## Setup
+
+You need [n8n](https://docs.n8n.io/), a Google account and a Discord server where you can create a webhook.
+
+1. Start n8n, for example with `npx n8n`, and import [`job-radar.json`](job-radar.json).
+2. Create a Google Sheet with a tab named `Stellen` ("jobs"). Put these headers in the first row, one per column:
+
+   `ID`, `Found on`, `Source`, `Company`, `Job title`, `Location`, `Remote`, `Working hours`, `Published on`, `Link`
+
+   You can add your own columns after these, for example `Status`.
+3. Open the **Settings** node and paste the address of your sheet and your Discord webhook URL.
+4. Connect your Google account in the **Read sheet** and **Add to sheet** nodes.
+5. Run it once with **Start manually**, then activate the workflow. n8n must be running at 10:00 for the daily run.
+
+> **Warning:** after setup, the workflow in your n8n contains your sheet address and webhook URL. Remove both before you share an export.
+
+### Settings you may want to change
+
+| Setting | Where | Default |
+| --- | --- | --- |
+| `MAX_AGE_DAYS` | the three search nodes | 50 days |
+| `HYBRID_STATES` | Search Working Student Jobs | `['NW']`, use `[]` for remote jobs only |
+| `MAX_PAGES` | the three search nodes | 8, 5 and 10 |
+| `itWords`, `itShort` | Filter IT jobs | IT keywords in German and English |
+
+## Files
+
+- [`job-radar.json`](job-radar.json): the complete workflow, ready to import
+- [`code/`](code): the JavaScript of the code nodes, copied from the workflow so that it is easier to read
+
+## Known limits
+
+- Arbeitnow has no search, so only its newest pages are read. After a long break, some ads can be missed.
+- The filter only sees the title and category, not the full ad. Some unsuitable jobs still get through and have to be sorted out by hand.
+
+## How it was made
+
+This is my first automation project. I defined the requirements, chose the rules for sources and filters, set up n8n, Google Sheets and Discord, and tested the workflow with live data. The code was written with the help of Claude (Anthropic).
