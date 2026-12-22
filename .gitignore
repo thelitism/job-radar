@@ -1,0 +1,8 @@
+# Never commit personal data or secrets
+.env
+.n8n/
+*.csv
+*.xlsx
+*.pdf
+*.docx
+*.local.json
