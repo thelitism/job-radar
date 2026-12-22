@@ -82,7 +82,7 @@ You need [n8n](https://docs.n8n.io/), a Google account and a Discord server wher
 
 ## Known limits
 
-- Arbeitnow has no search, so only its newest pages are read. After a long break, some ads might be missed.
+- Arbeitnow has no search, so only its newest pages are read. After a long break, some ads might go missing...
 - The filter only sees the title and category, not the full ad. Some unsuitable jobs still get through and have to be sorted out by hand.
 
 ## How it was made
